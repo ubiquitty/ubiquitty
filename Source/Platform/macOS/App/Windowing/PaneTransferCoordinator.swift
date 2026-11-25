@@ -69,26 +69,58 @@ package final class PaneTransferCoordinator: NSObject, NSDraggingSource {
         let originalFrame: NSRect
         var started = false
         var destination: Destination?
+
+        /// Whether the pointer at a screen point is past a click's slop.
+        func leavesOrigin(at point: NSPoint) -> Bool { hypot(point.x - origin.x, point.y - origin.y) > 4 }
     }
     private var nativeTabDrag: NativeTabDrag?
-    private var completingNativeTransfer: Transfer?
     private var nativeTrackingTimer: Timer?
 
-    /// Whether the transfer being completed was a drag that left its tab's
-    /// face, rather than a press released where it landed.
-    private var didCompletingDragStart = false
+    /// Drags whose button rose, each with whether it completes, waiting for
+    /// AppKit's tracker to return before they change any window's group.
+    private var endedNativeTabDrags: [(drag: NativeTabDrag, completes: Bool)] = []
+
+    /// How many terminal windows are dispatching a press.
+    ///
+    /// AppKit tracks a press on a tab, through any tear-off, inside that
+    /// press's dispatch, and its tear-off loop pumps the default run loop
+    /// mode. A block queued for that mode can run there, before AppKit reads
+    /// its tab bar again, and a group changed under it fails AppKit's
+    /// assertion that the dragged tab is still in its bar. Only the dispatch
+    /// returning says AppKit is done with the group.
+    private var pressDispatchDepth = 0
 
     /// Whether a tab is being dragged out of its strip, or such a drag is
     /// being settled: the selection AppKit moves meanwhile is provisional. A
     /// press that has not moved is a click, and the tab it selects is the
     /// person's choice.
     var isDraggingNativeTab: Bool {
-        nativeTabDrag?.started == true || (completingNativeTransfer != nil && didCompletingDragStart)
+        nativeTabDrag?.started == true || endedNativeTabDrags.contains { $0.drag.started }
     }
 
     func isTrackingNativeTab(from drive: RuntimeDrive) -> Bool {
-        guard let transfer = nativeTabDrag?.transfer ?? completingNativeTransfer else { return false }
-        return transfer.surface.drive.sharesRemoteWorkspaceConnection(with: drive)
+        if let drag = nativeTabDrag, drag.transfer.surface.drive.sharesRemoteWorkspaceConnection(with: drive) {
+            return true
+        }
+        return endedNativeTabDrags.contains { $0.drag.transfer.surface.drive.sharesRemoteWorkspaceConnection(with: drive) }
+    }
+
+    /// Reports that a terminal window begins dispatching a press.
+    func windowWillDispatchPress() {
+        pressDispatchDepth += 1
+    }
+
+    /// Reports that a terminal window's press dispatch returned, and with it
+    /// any tab tracker AppKit ran for the press.
+    func windowDidDispatchPress() {
+        pressDispatchDepth -= 1
+        guard pressDispatchDepth == 0 else { return }
+        // The tracker consumed the release the event monitor never sees.
+        if nativeTabDrag != nil, NSEvent.pressedMouseButtons & 1 == 0 {
+            finishNativeTabDrag()
+        } else {
+            settleNativeTabDrags()
+        }
     }
 
     private struct HostedPlacement {
@@ -172,8 +204,14 @@ package final class PaneTransferCoordinator: NSObject, NSDraggingSource {
         let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.updateNativeTabDrag(at: NSEvent.mouseLocation)
-                if NSEvent.pressedMouseButtons & 1 == 0 { self.finishNativeTabDrag() }
+                // A released drag lands where the last sample, and its
+                // highlight, found it. AppKit may already have dropped the
+                // torn-off window under the pointer, over that destination.
+                if NSEvent.pressedMouseButtons & 1 == 0 {
+                    self.finishNativeTabDrag()
+                } else {
+                    self.updateNativeTabDrag(at: NSEvent.mouseLocation)
+                }
             }
         }
         nativeTrackingTimer?.invalidate()
@@ -185,22 +223,21 @@ package final class PaneTransferCoordinator: NSObject, NSDraggingSource {
     private func updateNativeTabDrag(at point: NSPoint) {
         guard var drag = nativeTabDrag else { return }
         if !drag.started {
-            guard hypot(point.x - drag.origin.x, point.y - drag.origin.y) > 4 else { return }
+            guard drag.leavesOrigin(at: point) else { return }
             drag.started = true
             active = drag.transfer
         }
         drag.destination = nil
         var preview: Destination?
-        for window in NSApp.orderedWindows
-        where window.isVisible && !window.isMiniaturized
-            && window !== drag.transfer.controller.window && window.frame.contains(point)
-        {
+        for window in NSApp.orderedWindows where window.isVisible && !window.isMiniaturized && window.frame.contains(point) {
             guard let owner = window.windowController as? TerminalWindowController else {
                 // AppKit's floating drag preview is not a destination window.
                 if window.canBecomeKey { break }
                 continue
             }
-            if owner === drag.transfer.controller { continue }
+            // The dragged tab's window, while it shows, covers the windows
+            // behind it; AppKit hides it once the tab tears off.
+            if owner === drag.transfer.controller { break }
             guard window.attachedSheet == nil else { break }
             let location = window.convertPoint(fromScreen: point)
             // Native strips keep their own insertion marker and reorder rules.
@@ -229,24 +266,35 @@ package final class PaneTransferCoordinator: NSObject, NSDraggingSource {
     private func finishNativeTabDrag() {
         nativeTrackingTimer?.invalidate()
         nativeTrackingTimer = nil
-        guard let drag = nativeTabDrag else { return }
+        guard var drag = nativeTabDrag else { return }
         nativeTabDrag = nil
         active = nil
         removeDropViews()
-        let shouldComplete = drag.started && !cancelled
-        didCompletingDragStart = drag.started
-        completingNativeTransfer = drag.transfer
-        // The native tracker must finish detaching/reordering its windows before
-        // the backend or a pane transfer changes their ownership.
+        // A flick can tear a tab off between two samples: a drag still,
+        // though no sample chose a destination for it.
+        if !drag.started { drag.started = drag.leavesOrigin(at: NSEvent.mouseLocation) }
+        endedNativeTabDrags.append((drag, drag.started && !cancelled))
+        settleNativeTabDrags()
+    }
+
+    /// Completes the ended drags once no press dispatch, and so no AppKit
+    /// tab tracker, is on the stack.
+    private func settleNativeTabDrags() {
+        guard pressDispatchDepth == 0, !endedNativeTabDrags.isEmpty else { return }
+        // The tracker must finish detaching and reordering its windows before
+        // the backend or a pane transfer changes their ownership. A press
+        // dispatched before this pass runs holds the drags until it returns.
         RunLoop.main.perform(inModes: [.default]) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let transferred = shouldComplete && self.completeNativeTabDrag(drag)
-                self.completingNativeTransfer = nil
-                self.didCompletingDragStart = false
-                if !transferred {
-                    drag.transfer.controller.remoteWorkspaceDidChange(on: drag.transfer.surface)
-                }
+            MainActor.assumeIsolated { self?.completeEndedNativeTabDrags() }
+        }
+    }
+
+    private func completeEndedNativeTabDrags() {
+        while pressDispatchDepth == 0, let ended = endedNativeTabDrags.first {
+            let transferred = ended.completes && completeNativeTabDrag(ended.drag)
+            endedNativeTabDrags.removeFirst()
+            if !transferred {
+                ended.drag.transfer.controller.remoteWorkspaceDidChange(on: ended.drag.transfer.surface)
             }
         }
     }

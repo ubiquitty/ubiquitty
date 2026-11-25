@@ -51,7 +51,16 @@ open class ZoomTrackingWindow: TerminalWindow {
         if event.type == .leftMouseDown || (event.type == .keyDown && event.keyCode == 53) {
             zoomResize?.cancelZoomResize()
         }
+        guard event.type == .leftMouseDown else {
+            super.sendEvent(event)
+            return
+        }
+        // AppKit tracks a press on a tab, through any tear-off, inside this
+        // dispatch; a dragged tab's transfer waits for it to return.
+        let coordinator = PaneTransferCoordinator.shared
+        coordinator.windowWillDispatchPress()
         super.sendEvent(event)
+        coordinator.windowDidDispatchPress()
     }
 }
 
