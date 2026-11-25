@@ -141,6 +141,10 @@ final class UBAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMe
         // process because that is what the PTY layer copies into each child.
         LocaleEnvironment.exportIfNeeded()
 
+        // And the shell, for the same reason: launchd's `SHELL` is not the
+        // user's, and Core would start it in every tab that inherits a directory.
+        ShellEnvironment.exportIfNeeded()
+
         // Heal the terminfo entry when it does not resolve, then name the
         // $TERM spawned shells take.
         runFirstRunSetup()

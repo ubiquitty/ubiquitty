@@ -119,6 +119,7 @@ set(UBIQUITTY_SWIFT_SOURCES
     Source/Platform/macOS/App/Application/SessionLayout.swift
     Source/Platform/macOS/App/SecureInput.swift
     Source/Platform/macOS/App/LocaleEnvironment.swift
+    Source/Platform/macOS/App/ShellEnvironment.swift
     Source/Platform/macOS/App/CLIInstaller.swift
     Source/Platform/macOS/App/Updater.swift
     Source/Platform/macOS/App/ScriptingBridge.swift
@@ -227,6 +228,7 @@ if(UBIQUITTY_UI_TESTS)
         Source/Platform/macOS/UITest/Swift/BackgroundImageSettingsScenarios.swift
         Source/Platform/macOS/UITest/Swift/BoxGlyphRouteScenarios.swift
         Source/Platform/macOS/UITest/Swift/LocaleEnvironmentScenarios.swift
+        Source/Platform/macOS/UITest/Swift/ShellEnvironmentScenarios.swift
         Source/Platform/macOS/UITest/Swift/PastePushScenarios.swift
         Source/Platform/macOS/UITest/Swift/SymbolFallbackScenarios.swift
         Source/Platform/macOS/UITest/Swift/FontRoutingScenarios.swift

@@ -26,6 +26,7 @@ public final class PastePushScenarios: NSObject {
     public static func register() {
         FontZoomScenarios.register()
         LocaleEnvironmentScenarios.register()
+        ShellEnvironmentScenarios.register()
         BoxGlyphRouteScenarios.register()
         SymbolFallbackScenarios.register()
         FontRoutingScenarios.register()
