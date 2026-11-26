@@ -1129,6 +1129,35 @@ public final class TabStripStyling: NSObject {
         return bandGlass(in: strip) != nil
     }
 
+    /// A strip's glass fills, for a scenario reading its paint across focus
+    /// changes.
+    ///
+    /// - Parameter container: The window's titlebar container view.
+    /// - Returns: The band's style, whether each of the band's fills is hidden,
+    ///   and how many fills the selected pill shows; nil where the strip draws
+    ///   no glass band.
+    @available(macOS 26.0, *)
+    package static func testGlassFills(
+        in container: NSView
+    ) -> (bandStyle: NSGlassEffectView.Style, bandFillsHidden: [Bool], selectedPillFillsShown: Int)? {
+        guard let strip = tabStrip(in: container), let band = bandGlass(in: strip) else { return nil }
+        func fills(of glass: NSGlassEffectView) -> [CALayer] {
+            var found: [CALayer] = []
+            func collect(_ layer: CALayer) {
+                if TabStripMaterial.isGlassFill(layer) { found.append(layer) }
+                for sublayer in layer.sublayers ?? [] { collect(sublayer) }
+            }
+            if let root = TabStripMaterial.drawing(of: glass)?.layer { collect(root) }
+            return found
+        }
+        let selected = pills(in: strip)
+            .filter { pill in
+                enclosingTabButton(of: pill, under: strip).map { isActiveTabButton($0) } ?? false
+            }
+        let shown = selected.flatMap { fills(of: $0) }.filter { !$0.isHidden && ($0.presentation()?.opacity ?? $0.opacity) > 0 }
+        return (band.style, fills(of: band).map(\.isHidden), shown.count)
+    }
+
     /// Returns the native band's material tint for rendering tests.
     @available(macOS 26.0, *)
     package static func testBandTint(in container: NSView) -> NSColor? {

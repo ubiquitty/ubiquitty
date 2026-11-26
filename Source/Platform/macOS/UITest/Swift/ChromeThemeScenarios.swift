@@ -123,6 +123,111 @@ enum ChromeThemeScenarios {
             }
         }
 
+        // A themed strip keeps one track and a visible selection whether its
+        // window is key or not, and in the first frames after it becomes key:
+        // a clear band once left the selected tab without a pill, and greyed
+        // the track only while the window was key.
+        UBUITestRegister("tab_strip_keeps_its_track_and_selection_through_focus") { context in
+            guard let t = context else { return }
+            MainActor.assumeIsolated {
+                guard #available(macOS 26.0, *) else { return }
+                guard let app = SettingsBridge.app, let dark = catalogThemeIndex(named: "Noir"),
+                    let light = catalogThemeIndex(named: "Noir Clair")
+                else {
+                    t.expect(false, desc: "the settings path and both comparison themes exist")
+                    return
+                }
+                let unthemed = String(Ubiquitty.Preferences.liveDocument().pointee)
+                let originalPolicy = NSApp.activationPolicy()
+                let originalApplication = NSWorkspace.shared.frontmostApplication
+                defer {
+                    t.restoreConfiguration(unthemed)
+                    TerminalWindowController.applyThemeToOpenWindows()
+                    NSApp.setActivationPolicy(originalPolicy)
+                    if originalApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                        originalApplication?.activate(options: [])
+                    }
+                }
+                // Key state needs an active application, which an accessory one
+                // is refused while the operator works in another.
+                NSApp.setActivationPolicy(.regular)
+                guard
+                    let shell = TerminalWindowController.spawn(
+                        arguments: ["/bin/sh", "-c", "exec sleep 1000"],
+                        localePolicy: .auto,
+                        sessionLifetime: .outlivesChild
+                    ), let first = shell.window
+                else {
+                    t.expect(false, desc: "a window opens for the focus changes")
+                    return
+                }
+                defer { (first.tabGroup?.windows ?? [first]).forEach { $0.close() } }
+                shell.newWindowForTab(nil)
+                t.expect(t.wait(until: { first.tabGroup?.windows.count == 2 }, timeout: 8), desc: "a second tab opens")
+                (first.tabGroup?.windows.last?.windowController as? TerminalWindowController)?.newWindowForTab(nil)
+                t.expect(t.wait(until: { first.tabGroup?.windows.count == 3 }, timeout: 8), desc: "a third tab opens")
+                guard let selected = first.tabGroup?.selectedWindow else {
+                    t.expect(false, desc: "the group has a selected tab")
+                    return
+                }
+                let focusWindow = NSWindow(
+                    contentRect: NSRect(x: -2000, y: -2000, width: 200, height: 100),
+                    styleMask: [.titled, .closable],
+                    backing: .buffered,
+                    defer: false
+                )
+                focusWindow.isReleasedWhenClosed = false
+                focusWindow.tabbingMode = .disallowed
+                defer { focusWindow.close() }
+                let container = { () -> NSView? in
+                    selected.contentView?.superview.flatMap { TabStripStyling.titlebarContainer(searchingFrom: $0) }
+                }
+                var wasFocused = false
+                for (theme, name) in [(dark, "Noir"), (light, "Noir Clair")] {
+                    app.settingsSelectTheme(theme)
+                    focusWindow.makeKeyAndOrderFront(nil)
+                    t.pump(0.5)
+                    guard let unfocused = container() else {
+                        t.expect(false, desc: "the selected tab has a titlebar strip under \(name)")
+                        continue
+                    }
+                    expectGlassTrackKeepsSelection(t, container: unfocused, state: "\(name), unfocused")
+
+                    let deadline = Date(timeIntervalSinceNow: 10)
+                    while !selected.isKeyWindow && Date() < deadline {
+                        // The cooperative request waits on the operator's front
+                        // application to yield; this one is what RemoteWorkspace
+                        // scenarios take key with.
+                        NSApp.activate(ignoringOtherApps: true)
+                        selected.makeKeyAndOrderFront(nil)
+                        let until = Date(timeIntervalSinceNow: 0.05)
+                        if let event = NSApp.nextEvent(matching: .any, until: until, inMode: .default, dequeue: true) {
+                            NSApp.sendEvent(event)
+                        }
+                    }
+                    guard selected.isKeyWindow, let focused = container() else { continue }
+                    wasFocused = true
+                    // The frames right after the window becomes key: the same
+                    // turn, the commit that shows it, and the next few frames.
+                    expectGlassTrackKeepsSelection(t, container: focused, state: "\(name), the turn it becomes key")
+                    CATransaction.flush()
+                    expectGlassTrackKeepsSelection(t, container: focused, state: "\(name), its first commit as key")
+                    for delay in [0.008, 0.016, 0.033, 0.1, 0.5] {
+                        t.pump(delay)
+                        let state = "\(name), \(Int(delay * 1000)) ms after it becomes key"
+                        expectGlassTrackKeepsSelection(t, container: focused, state: state)
+                    }
+                    focusWindow.makeKeyAndOrderFront(nil)
+                    expectGlassTrackKeepsSelection(t, container: focused, state: "\(name), the turn it resigns key")
+                    t.pump(0.3)
+                    expectGlassTrackKeepsSelection(t, container: focused, state: "\(name), after it resigns key")
+                }
+                if !wasFocused {
+                    t.refuse("macOS did not hand the test window key status; the focused frames went unexercised")
+                }
+            }
+        }
+
         UBUITestRegister("tab_material_survives_focus_and_opacity_changes") { context in
             guard let t = context else { return }
             MainActor.assumeIsolated {
@@ -130,11 +235,12 @@ enum ChromeThemeScenarios {
                 let band = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: 200, height: 28))
                 band.style = .regular
                 let glassMaterial = TabStripMaterial(glassBand: band)
-                t.expect(band.style == .clear, desc: "the macOS 26 glass-band path retains native clear material")
-                band.style = .regular
-                t.expect(band.style == .clear, desc: "a native style refresh cannot restore an opaque glass band")
+                t.expect(
+                    band.style == .regular,
+                    desc: "the macOS 26 glass-band path keeps the band's native style, which its pills take their fill from"
+                )
                 glassMaterial.restore()
-                t.expect(band.style == .regular, desc: "releasing the adapter restores the original glass-band style")
+                t.expect(band.style == .regular, desc: "releasing the adapter leaves the band's style as AppKit set it")
 
                 func glassChrome(opacity: Double) -> String {
                     "[appearance]\nbackground_opacity = \(opacity)\nblur_radius = 20.0\ntitlebar_style = \"themed\"\n"
@@ -220,6 +326,7 @@ enum ChromeThemeScenarios {
                                         TabStripStyling.stripHasBand(in: container),
                                         desc: "the native glass-band hierarchy is supported: \(state)"
                                     )
+                                    expectGlassTrackKeepsSelection(t, container: container, state: state)
                                 }
                                 t.expect(
                                     TabStripStyling.testPaint(in: container)?.styles == [.regular, .regular],
@@ -988,6 +1095,28 @@ private func expectTitlesCarryTheirBake(
         )
     }
     t.expect(measured == windows.count, desc: "\(state) every tab title was measured")
+}
+
+/// Expects a macOS 26 glass strip to keep its band's native style with the
+/// band's fill hidden, and its selected pill to show a fill.
+///
+/// The band's fill is what greys the track while its window is key, and the
+/// pills take their variant from the band: a clear band leaves the selected
+/// tab with no pill to show. A strip drawn another way has nothing to check.
+///
+/// - Parameters:
+///   - t: The scenario's context.
+///   - container: The window's titlebar container view.
+///   - state: The state checked, for the failure message.
+@MainActor
+private func expectGlassTrackKeepsSelection(_ t: UBUITestContext, container: NSView, state: String) {
+    guard #available(macOS 26.0, *), let fills = TabStripStyling.testGlassFills(in: container) else { return }
+    t.expect(fills.bandStyle == .regular, desc: "the track keeps its native glass style: \(state)")
+    t.expect(
+        !fills.bandFillsHidden.isEmpty && fills.bandFillsHidden.allSatisfy { $0 },
+        desc: "the track's fill stays hidden (hidden per fill: \(fills.bandFillsHidden)): \(state)"
+    )
+    t.expect(fills.selectedPillFillsShown > 0, desc: "the selected tab shows its pill: \(state)")
 }
 
 /// Asserts every tab of a group bakes its title in one ink at Core's coverage.
